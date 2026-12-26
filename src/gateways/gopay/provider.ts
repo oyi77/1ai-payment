@@ -16,6 +16,7 @@
  * - OTP login flow (RequestOTP / VerifyOTP).
  */
 
+import { encrypt } from "../../utils/crypto";
 import { GatewayError } from "../../utils/errors";
 import { logger } from "../../utils/logger";
 import { staticToDynamicQris } from "../../utils/qris";
@@ -32,7 +33,7 @@ import {
 	defaultStaticHeaders,
 	merchantDetail,
 } from "./constants";
-import { normalizeGoPayTransaction, type RawGoPayTransaction } from "./feed";
+import { type RawGoPayTransaction, normalizeGoPayTransaction } from "./feed";
 import { TokenManager, type TokenSet } from "./token";
 
 /** Persisted GoPay session (exported by paygateme's CLI). */
@@ -127,7 +128,7 @@ export class GoPayProvider {
 			},
 			tokenSet,
 			{
-				// Persist rotated tokens back into platform_gateways.
+				// Persist rotated tokens back into the store the session came from.
 				onTokenRefreshed: async (tokens: TokenSet) => {
 					const updated: GoPaySessionState = {
 						accessToken: tokens.accessToken,
@@ -138,12 +139,25 @@ export class GoPayProvider {
 						merchantName: s.merchantName,
 						staticQris: s.staticQris,
 					};
+					const credentials = encrypt(
+						JSON.stringify({
+							session: JSON.stringify(updated),
+							staticQris: updated.staticQris,
+						}),
+					);
+
 					const { getDb } = await import("../../config/database");
-					const { encrypt } = await import("../../utils/crypto");
 					const db = getDb();
+					if (s.merchantId) {
+						await db.execute({
+							sql: `UPDATE merchant_gateways SET credentials = ?, updated_at = datetime('now') WHERE merchant_id = ? AND gateway = 'gopay'`,
+							args: [credentials, s.merchantId],
+						});
+						return;
+					}
 					await db.execute({
 						sql: `UPDATE platform_gateways SET credentials = ?, updated_at = datetime('now') WHERE gateway = 'gopay'`,
-						args: [encrypt(JSON.stringify({ session: JSON.stringify(updated), staticQris: updated.staticQris }))],
+						args: [credentials],
 					});
 				},
 				refreshBeforeExpiryMs: 5 * 60 * 1000,
@@ -204,16 +218,24 @@ export class GoPayProvider {
 			if (!retry.ok) {
 				const text = await retry.text().catch(() => "");
 				if (retry.status === 401) {
-					throw new AuthRequiredError("GoPay rejected refreshed token; re-login required");
+					throw new AuthRequiredError(
+						"GoPay rejected refreshed token; re-login required",
+					);
 				}
-				throw new GatewayError("gopay", `HTTP ${retry.status}: ${text.slice(0, 200)}`);
+				throw new GatewayError(
+					"gopay",
+					`HTTP ${retry.status}: ${text.slice(0, 200)}`,
+				);
 			}
 			return (await retry.json()) as T;
 		}
 
 		if (!res.ok) {
 			const text = await res.text().catch(() => "");
-			throw new GatewayError("gopay", `HTTP ${res.status}: ${text.slice(0, 200)}`);
+			throw new GatewayError(
+				"gopay",
+				`HTTP ${res.status}: ${text.slice(0, 200)}`,
+			);
 		}
 		return (await res.json()) as T;
 	}
@@ -276,7 +298,9 @@ export class GoPayProvider {
  * rejected with 401 by GoID. Bearer header deliberately empty — auth
  * endpoints must never re-enter the 401 auto-retry loop.
  */
-export async function refreshGoIDTokens(refreshToken: string): Promise<TokenSet> {
+export async function refreshGoIDTokens(
+	refreshToken: string,
+): Promise<TokenSet> {
 	const body = {
 		client_id: DEFAULT_GOID_CLIENT_ID,
 		data: { refresh_token: refreshToken },
@@ -300,21 +324,24 @@ export async function refreshGoIDTokens(refreshToken: string): Promise<TokenSet>
 				"Refresh token expired or invalid; GoPay re-login required",
 			);
 		}
-		throw new GatewayError("gopay", `Token refresh failed: ${res.status} ${text.slice(0, 200)}`);
+		throw new GatewayError(
+			"gopay",
+			`Token refresh failed: ${res.status} ${text.slice(0, 200)}`,
+		);
 	}
 
 	const payload = (await res.json()) as GoIDTokenPayload;
 	if (!payload.access_token) {
-		throw new AuthRequiredError("Token response missing access token; re-login required");
+		throw new AuthRequiredError(
+			"Token response missing access token; re-login required",
+		);
 	}
 
 	return {
 		accessToken: payload.access_token,
 		refreshToken: payload.refresh_token || refreshToken,
 		tokenType: payload.token_type || "Bearer",
-		expiresAt: payload.expires_in
-			? Date.now() + payload.expires_in * 1000
-			: 0,
+		expiresAt: payload.expires_in ? Date.now() + payload.expires_in * 1000 : 0,
 	};
 }
 

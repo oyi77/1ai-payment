@@ -20,8 +20,10 @@
  */
 
 import { getConfig, resolveGatewayConfig } from "../../config/env";
+import { resolveSession } from "../../services/platform-gateway.service";
 import { GatewayError } from "../../utils/errors";
 import { logger } from "../../utils/logger";
+import { staticToDynamicQris } from "../../utils/qris";
 import { assertSanePaymentMethod } from "../base";
 import type {
 	CreatePaymentParams,
@@ -33,8 +35,7 @@ import type {
 	PaymentGateway,
 	PaymentMethod,
 } from "../base";
-import { staticToDynamicQris } from "../../utils/qris";
-import { isAuthRequired, GoPayProvider } from "./provider";
+import { GoPayProvider, isAuthRequired } from "./provider";
 
 export interface GoPayMerchantConfig {
 	apiKey?: string;
@@ -61,7 +62,8 @@ async function resolveProvider(
 			)) as unknown as GoPayMerchantConfig)
 		: ({} as GoPayMerchantConfig);
 
-	const sessionJson = m.session || base.GOPAY_SESSION_JSON;
+	const platformSession = await resolveSession("gopay", merchantId);
+	const sessionJson = platformSession || m.session || base.GOPAY_SESSION_JSON;
 	if (!sessionJson) {
 		return { provider: null, config: m };
 	}
@@ -126,9 +128,12 @@ export class GoPayGateway implements PaymentGateway, FeedGateway {
 		}
 
 		if (!provider) {
-			logger.warn("GoPay: no session configured, returning placeholder payment", {
-				order_id: params.orderId,
-			});
+			logger.warn(
+				"GoPay: no session configured, returning placeholder payment",
+				{
+					order_id: params.orderId,
+				},
+			);
 		}
 
 		return {

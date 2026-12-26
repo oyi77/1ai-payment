@@ -20,8 +20,14 @@
  */
 
 import { getConfig, resolveGatewayConfig } from "../../config/env";
+import {
+	getPlatformGateway,
+	resolveSession,
+} from "../../services/platform-gateway.service";
+import { decrypt } from "../../utils/crypto";
 import { GatewayError } from "../../utils/errors";
 import { logger } from "../../utils/logger";
+import { staticToDynamicQris } from "../../utils/qris";
 import { assertSanePaymentMethod } from "../base";
 import type {
 	CreatePaymentParams,
@@ -33,8 +39,7 @@ import type {
 	PaymentGateway,
 	PaymentMethod,
 } from "../base";
-import { staticToDynamicQris } from "../../utils/qris";
-import { isAuthRequired, ShopeeProvider } from "./provider";
+import { ShopeeProvider, isAuthRequired } from "./provider";
 
 export interface ShopeeMerchantConfig {
 	apiKey?: string;
@@ -62,7 +67,8 @@ async function resolveProvider(
 			)) as unknown as ShopeeMerchantConfig)
 		: ({} as ShopeeMerchantConfig);
 
-	const sessionJson = m.session || base.SHOPEE_SESSION_JSON;
+	const platformSession = await resolveSession("shopee", merchantId);
+	const sessionJson = platformSession || m.session || base.SHOPEE_SESSION_JSON;
 	if (!sessionJson) {
 		return { provider: null, config: m };
 	}
@@ -89,6 +95,63 @@ async function resolveProvider(
 		}
 		throw err;
 	}
+}
+
+async function persistSession(
+	merchantId: string | undefined,
+	exportedSessionJson: string,
+): Promise<boolean> {
+	// Read back what we loaded for this key so we know the source and the
+	// staticQris to preserve, without trusting the caller's copy.
+	const { getDb } = await import("../../config/database");
+	const { encrypt } = await import("../../utils/crypto");
+	const db = getDb();
+
+	if (merchantId) {
+		const row = await db.execute({
+			sql: `SELECT credentials FROM merchant_gateways
+					WHERE merchant_id = ? AND gateway = 'shopee' AND enabled = 1`,
+			args: [merchantId],
+		});
+		if (row.rows.length === 0) return false;
+		const stored = JSON.parse(decrypt(row.rows[0].credentials as string)) as {
+			session?: string;
+			staticQris?: string;
+		};
+		if (!stored?.session || stored.session === exportedSessionJson)
+			return false;
+		await db.execute({
+			sql: `UPDATE merchant_gateways SET credentials = ?, updated_at = datetime('now')
+					WHERE merchant_id = ? AND gateway = 'shopee'`,
+			args: [
+				encrypt(
+					JSON.stringify({
+						session: exportedSessionJson,
+						staticQris: stored.staticQris,
+					}),
+				),
+				merchantId,
+			],
+		});
+		return true;
+	}
+
+	const platform = await getPlatformGateway("shopee");
+	if (!platform?.credentials?.session) return false;
+	if (platform.credentials.session === exportedSessionJson) return false;
+	await db.execute({
+		sql: `UPDATE platform_gateways SET credentials = ?, updated_at = datetime('now')
+				WHERE gateway = 'shopee'`,
+		args: [
+			encrypt(
+				JSON.stringify({
+					session: exportedSessionJson,
+					staticQris: platform.credentials.staticQris,
+				}),
+			),
+		],
+	});
+	return true;
 }
 
 export class ShopeeGateway implements PaymentGateway, FeedGateway {
@@ -131,9 +194,12 @@ export class ShopeeGateway implements PaymentGateway, FeedGateway {
 		}
 
 		if (!provider) {
-			logger.warn("Shopee: no session configured, returning placeholder payment", {
-				order_id: params.orderId,
-			});
+			logger.warn(
+				"Shopee: no session configured, returning placeholder payment",
+				{
+					order_id: params.orderId,
+				},
+			);
 		}
 
 		return {
@@ -230,7 +296,20 @@ export class ShopeeGateway implements PaymentGateway, FeedGateway {
 		// Window: 24h lookback (paygateme DefaultTransactionLookback parity).
 		const now = new Date();
 		const start = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-		return provider.fetchTransactions(start, now);
+		const result = await provider.fetchTransactions(start, now);
+
+		// Persist any refreshed cookies (SSO re-mint / rotated tokens) back to
+		// the store the session came from. Mirrors the GoPay onTokenRefreshed.
+		// Cheap: only writes when the exported session differs from the
+		// operator-pasted one.
+		const exported = JSON.stringify(provider.exportSession());
+		const persisted = await persistSession(opts?.merchantId, exported);
+		if (persisted) {
+			logger.info("Shopee: refreshed session cookies persisted", {
+				merchantId: opts?.merchantId ?? "platform",
+			});
+		}
+		return result;
 	}
 
 	/** Surface AUTH_REQUIRED distinctly so ops/alerts can react. */
